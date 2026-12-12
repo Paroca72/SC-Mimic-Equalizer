@@ -1,6 +1,7 @@
 #pragma once
 
 #include <juce_audio_processors/juce_audio_processors.h>
+#include <juce_dsp/juce_dsp.h>
 #include <atomic>
 #include "Analysis/SpectrumAnalyzer.h"
 #include "Analysis/SpectralProfile.h"
@@ -114,6 +115,7 @@ private:
     SpectrumAnalyzer liveAnalyzer;    // finestra continua della modalita' Live (dormiente)
     BandEq eq;
     BandEq eqSide;
+    juce::dsp::Limiter<float> outputLimiter; // sicurezza d'ascolto sull'output corretto
     juce::AudioBuffer<float> midBuffer, sideBuffer;
 
     std::atomic<State> state { State::idle };
@@ -139,6 +141,7 @@ private:
     std::atomic<bool> liveNeedsReset { false };
     std::atomic<float> reactivity { 0.5f };
     std::atomic<int> pendingEvents { 0 };
+    juce::CriticalSection correctionLock; // correzione letta dal thread audio, scritta dai raffinamenti
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (SCEqualizerAudioProcessor)
 };

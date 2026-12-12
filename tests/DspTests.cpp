@@ -124,12 +124,12 @@ int main()
     {
         BandEq eq;
         eq.prepare (fs, 2);
-        auto buf = makeSine (1000.0, 2.0, 0.5f);
+        auto buf = makeSine (1000.0, 2.0, 0.2f);
         std::array<float, (size_t) SpectralProfile::numBands> gains {};
         gains[(size_t) SpectralProfile::bandIndexForFrequency (1000.0)] = 12.0f;
         eq.setGains (gains, 1.0f);
         eq.process (buf);
-        const double inRms = 0.5 / std::sqrt (2.0);
+        const double inRms = 0.2 / std::sqrt (2.0);
         const double outRms = rms (buf, buf.getNumSamples() - fs, fs); // ultimo secondo
         const double ratio = outRms / inRms;
         const double expected = std::pow (10.0, 12.0 / 20.0); // ~3.98
@@ -141,13 +141,13 @@ int main()
     {
         BandEq eq;
         eq.prepare (fs, 2);
-        auto buf1 = makeSine (1000.0, 2.0, 0.5f);
+        auto buf1 = makeSine (1000.0, 2.0, 0.2f);
         auto buf2 = buf1;
         std::array<float, (size_t) SpectralProfile::numBands> gains {};
         gains[(size_t) SpectralProfile::bandIndexForFrequency (1000.0)] = 12.0f;
         eq.setGains (gains, 0.5f);
         eq.process (buf2);
-        const double inRms = 0.5 / std::sqrt (2.0);
+        const double inRms = 0.2 / std::sqrt (2.0);
         const double r1 = rms (buf1, buf1.getNumSamples() - fs, fs) / inRms;
         const double r2 = rms (buf2, buf2.getNumSamples() - fs, fs) / inRms;
         std::cout << "  r1 (senza eq) = " << r1 << ", r2 (50%) = " << r2 << "\n";
@@ -159,12 +159,12 @@ int main()
         BandEq eq;
         eq.prepare (fs, 2);
         eq.setGlide (0.5f);
-        auto buf = makeSine (1000.0, 3.0, 0.5f);
+        auto buf = makeSine (1000.0, 3.0, 0.2f);
         std::array<float, (size_t) SpectralProfile::numBands> gains {};
         gains[(size_t) SpectralProfile::bandIndexForFrequency (1000.0)] = 12.0f;
         eq.setGains (gains, 1.0f);
         eq.process (buf);
-        const double inRms = 0.5 / std::sqrt (2.0);
+        const double inRms = 0.2 / std::sqrt (2.0);
         const double outRms = rms (buf, buf.getNumSamples() - fs, fs); // ultimo secondo
         const double ratio = outRms / inRms;
         const double expected = std::pow (10.0, 12.0 / 20.0);
@@ -187,7 +187,7 @@ int main()
                 {
                     const double x = rng.nextFloat() * 2.0f - 1.0f;
                     y += a * (x - y);
-                    d[s] = (float) (y * 4.0);
+                    d[s] = (float) y;
                 }
             }
             return buf;
@@ -386,6 +386,39 @@ int main()
         std::cout << "  M/S: Mid medio = " << em << " dB, Side medio = " << es << " dB\n";
         CHECK (em < 0.5 && xm < 2.0, "loop chiuso M/S: Mid converge");
         CHECK (es < 0.5 && xs < 2.0, "loop chiuso M/S: Side converge");
+    }
+
+    // --- Test 11: gate SNR - le bande dentro una regione quasi muta larga non
+    //     vengono potenziate (lo smussamento alza solo i bordi, perche' WYSIWYG) ---
+    {
+        auto makeCombSparse = [] (int quietFrom, int quietTo, double seconds)
+        {
+            juce::AudioBuffer<float> buf (2, (int) (fs * seconds));
+            for (int ch = 0; ch < buf.getNumChannels(); ++ch)
+            {
+                auto* d = buf.getWritePointer (ch);
+                for (int s = 0; s < buf.getNumSamples(); ++s)
+                {
+                    double v = 0.0;
+                    for (int b = 0; b < SpectralProfile::numBands; ++b)
+                    {
+                        const float amp = (b >= quietFrom && b <= quietTo) ? 0.002f : 1.0f;
+                        v += amp * std::sin (juce::MathConstants<double>::twoPi * SpectralProfile::bandCenter (b) * (double) s / fs);
+                    }
+                    d[s] = (float) (v / (double) SpectralProfile::numBands);
+                }
+            }
+            return buf;
+        };
+
+        SpectrumAnalyzer aT, aC;
+        aT.prepare (fs);
+        aC.prepare (fs);
+        feed (aT, makeCombSparse (-1, -1, 4.0));  // target piatto
+        feed (aC, makeCombSparse (25, 40, 4.0));  // sorgente con regione 25-40 quasi muta
+        const auto gains = match::computeCorrection (aT.getAveragedProfile(), aC.getAveragedProfile());
+        CHECK (gains[(size_t) 30] <= 0.5f,
+               "gate SNR: regione quasi muta non potenziata (g[30] = " + std::to_string (gains[(size_t) 30]) + ")");
     }
 
     // --- Test 7: round-trip JSON del preset ---

@@ -30,6 +30,13 @@ void SCEqualizerAudioProcessor::prepareToPlay (double sampleRate, int samplesPer
     eqSide.prepare (sampleRate, 1);
     eqSide.reset();
 
+    const juce::dsp::ProcessSpec lspec { sampleRate, 2,
+        (juce::uint32) juce::jmax (samplesPerBlock, 1024) };
+    outputLimiter.prepare (lspec);
+    outputLimiter.setThreshold (-0.5f);
+    outputLimiter.setRelease (30.0f);
+    outputLimiter.reset();
+
     const int capacity = juce::jmax (samplesPerBlock, 1024) + 64;
     midBuffer.setSize (1, capacity, false, false, false);
     sideBuffer.setSize (1, capacity, false, false, false);
@@ -162,9 +169,15 @@ void SCEqualizerAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, 
     {
         if (std::abs (a - appliedAmount) > 1.0e-3f)
         {
-            appliedAmount = a;
-            eq.setGains (correction, a);
-            eqSide.setGains (correctionSide, a);
+            std::array<float, (size_t) SpectralProfile::numBands> corrMid, corrS;
+            {
+                const juce::ScopedLock sl (correctionLock);
+                corrMid = correction;
+                corrS = correctionSide;
+                appliedAmount = a;
+            }
+            eq.setGains (corrMid, a);
+            eqSide.setGains (corrS, a);
         }
         eq.process (midBuffer);
         eqSide.process (sideBuffer);
@@ -186,6 +199,11 @@ void SCEqualizerAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, 
         {
             buffer.copyFrom (0, 0, midBuffer, 0, 0, n);
         }
+
+        // Sicurezza d'ascolto: nessun burst oltre -0.5 dBFS.
+        juce::dsp::AudioBlock<float> block (buffer);
+        juce::dsp::ProcessContextReplacing<float> lctx (block);
+        outputLimiter.process (lctx);
 
         // Spettro live post-EQ (display "out").
         outputAnalyzer.process (buffer.getArrayOfReadPointers(), buffer.getNumChannels(), n);
@@ -352,7 +370,11 @@ void SCEqualizerAudioProcessor::finalizeMatch()
 
     const auto current = analyzer.getAveragedProfile();
     matchedSource = current;
-    correction = match::computeCorrection (target, current);
+    const auto gMid = match::computeCorrection (target, current);
+    {
+        const juce::ScopedLock sl (correctionLock);
+        correction = gMid;
+    }
 
     // Guardia anti-mono: side sotto -30 dB rispetto al Mid non si corregge.
     const double midPower = juce::jmax (analyzer.getTotalAveragePower(), 1.0e-30);
@@ -363,10 +385,13 @@ void SCEqualizerAudioProcessor::finalizeMatch()
     {
         const auto currentSide = sideAnalyzer.getAveragedProfile();
         matchedSourceSide = currentSide;
-        correctionSide = match::computeCorrection (targetSide, currentSide);
+        const auto gSide = match::computeCorrection (targetSide, currentSide);
+        const juce::ScopedLock sl (correctionLock);
+        correctionSide = gSide;
     }
     else
     {
+        const juce::ScopedLock sl (correctionLock);
         correctionSide.fill (0.0f);
         matchedSourceSide = SpectralProfile();
     }
@@ -382,18 +407,24 @@ void SCEqualizerAudioProcessor::applyRefinedCorrection (const std::array<float, 
 {
     if (! matched)
         return;
-    correction = refined;
-    appliedAmount = amountParam->get();
-    eq.setGains (correction, appliedAmount);
+    {
+        const juce::ScopedLock sl (correctionLock);
+        correction = refined;
+        appliedAmount = amountParam->get();
+    }
+    eq.setGains (refined, appliedAmount);
 }
 
 void SCEqualizerAudioProcessor::applyRefinedCorrectionSide (const std::array<float, (size_t) SpectralProfile::numBands>& refined)
 {
     if (! matchedSide)
         return;
-    correctionSide = refined;
-    appliedAmount = amountParam->get();
-    eqSide.setGains (correctionSide, appliedAmount);
+    {
+        const juce::ScopedLock sl (correctionLock);
+        correctionSide = refined;
+        appliedAmount = amountParam->get();
+    }
+    eqSide.setGains (refined, appliedAmount);
 }
 
 int SCEqualizerAudioProcessor::pollEvents()

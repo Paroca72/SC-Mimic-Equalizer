@@ -45,6 +45,16 @@ namespace match
         for (int i = 0; i < N; ++i)
             g[(size_t) i] = juce::jlimit (-maxGainDb, maxGainDb, g[(size_t) i]);
 
+        // Gate SNR: le bande del sorgente oltre 45 dB sotto il suo massimo sono
+        // pavimento di rumore: potenziarle amplificherebbe rumore puro. Tagli ammessi.
+        float curMax = -1.0e30f;
+        for (int i = 0; i < N; ++i)
+            curMax = juce::jmax (curMax, current[(size_t) i]);
+        const float noiseFloor = curMax - 45.0f;
+        for (int i = firstCorrectableBand; i < N; ++i)
+            if (current[(size_t) i] < noiseFloor && g[(size_t) i] > 0.0f)
+                g[(size_t) i] = 0.0f;
+
         return g;
     }
 
@@ -82,6 +92,12 @@ namespace match
         std::array<int, (size_t) N> gridCount {};
         for (int i = 0; i < gridPoints; ++i)
             ++gridCount[(size_t) gridBand[(size_t) i]];
+
+        // stesso gate SNR di computeCorrection: niente boost delle bande rumorose
+        float curMax = -1.0e30f;
+        for (int b = 0; b < N; ++b)
+            curMax = juce::jmax (curMax, current[(size_t) b]);
+        const float noiseFloor = curMax - 45.0f;
 
         for (int iteration = 0; iteration < maxIterations; ++iteration)
         {
@@ -134,6 +150,8 @@ namespace match
                 const double achieved = current[(size_t) b] + (filtDb[(size_t) b] - filtMean);
                 const double residual = target[(size_t) b] - achieved;
                 worst = juce::jmax (worst, std::abs (residual));
+                if (current[(size_t) b] < noiseFloor && residual > 0.0)
+                    continue; // non potenziare il pavimento di rumore
                 g[(size_t) b] = juce::jlimit (-maxGainDb, maxGainDb,
                                               g[(size_t) b] + (float) (0.9 * residual));
             }
