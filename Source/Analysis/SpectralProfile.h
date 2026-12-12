@@ -13,6 +13,8 @@ struct SpectralProfile
     static constexpr float maxFreq = 20000.0f;
 
     std::array<float, (size_t) numBands> bandsDb {};
+    std::array<float, (size_t) numBands> sideDb {};  // curva Side (se hasSide)
+    bool hasSide = false;
     juce::String name;
     int version = 2;
 

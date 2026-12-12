@@ -281,6 +281,113 @@ int main()
         CHECK (meanErr < 3.0 && maxErr < 8.0, "match converge anche su curve dentate");
     }
 
+    // --- Test 10: loop chiuso Mid/Side completo ---
+    {
+        auto makeMSBuffer = [] (double midCutoff, double sideCutoff, double seconds)
+        {
+            juce::AudioBuffer<float> buf (2, (int) (fs * seconds));
+            juce::Random rng (7);
+            const double am = 1.0 - std::exp (-juce::MathConstants<double>::twoPi * midCutoff / fs);
+            const double as = 1.0 - std::exp (-juce::MathConstants<double>::twoPi * sideCutoff / fs);
+            double ym = 0.0, ys = 0.0;
+            auto* l = buf.getWritePointer (0);
+            auto* r = buf.getWritePointer (1);
+            for (int s = 0; s < buf.getNumSamples(); ++s)
+            {
+                const double xm = rng.nextFloat() * 2.0f - 1.0f;
+                const double xs = rng.nextFloat() * 2.0f - 1.0f;
+                ym += am * (xm - ym);
+                ys += as * (xs - ys);
+                l[s] = (float) (ym + ys) * 0.5f;
+                r[s] = (float) (ym - ys) * 0.5f;
+            }
+            return buf;
+        };
+
+        auto splitAndFeed = [] (const juce::AudioBuffer<float>& buf, SpectrumAnalyzer& am, SpectrumAnalyzer& asf)
+        {
+            const int n = buf.getNumSamples();
+            juce::AudioBuffer<float> mid (1, n), side (1, n);
+            const auto* l = buf.getReadPointer (0);
+            const auto* r = buf.getReadPointer (1);
+            for (int i = 0; i < n; ++i)
+            {
+                mid.setSample (0, i, (l[i] + r[i]) * 0.5f);
+                side.setSample (0, i, (l[i] - r[i]) * 0.5f);
+            }
+            am.process (mid.getArrayOfReadPointers(), 1, n);
+            asf.process (side.getArrayOfReadPointers(), 1, n);
+        };
+
+        SpectrumAnalyzer tM, tS, cM, cS, oM, oS;
+        for (auto* a : { &tM, &tS, &cM, &cS, &oM, &oS })
+            a->prepare (fs);
+
+        const auto tgt = makeMSBuffer (1500.0, 600.0, 4.0);   // riferimento
+        splitAndFeed (tgt, tM, tS);
+        const auto cur = makeMSBuffer (3000.0, 250.0, 4.0);   // destinazione diversa
+        splitAndFeed (cur, cM, cS);
+
+        auto gM = match::computeCorrection (tM.getAveragedProfile(), cM.getAveragedProfile());
+        auto gS = match::computeCorrection (tS.getAveragedProfile(), cS.getAveragedProfile());
+        gM = match::refineCorrection (tM.getAveragedProfile(), cM.getAveragedProfile(), gM, fs, 1.0f, 20);
+        gS = match::refineCorrection (tS.getAveragedProfile(), cS.getAveragedProfile(), gS, fs, 1.0f, 20);
+
+        BandEq eqM, eqS;
+        eqM.prepare (fs, 1);
+        eqS.prepare (fs, 1);
+        eqM.setGains (gM, 1.0f);
+        eqS.setGains (gS, 1.0f);
+
+        const int n = cur.getNumSamples();
+        juce::AudioBuffer<float> mid (1, n), side (1, n);
+        {
+            const auto* l = cur.getReadPointer (0);
+            const auto* r = cur.getReadPointer (1);
+            for (int i = 0; i < n; ++i)
+            {
+                mid.setSample (0, i, (l[i] + r[i]) * 0.5f);
+                side.setSample (0, i, (l[i] - r[i]) * 0.5f);
+            }
+        }
+        eqM.process (mid);
+        eqS.process (side);
+
+        juce::AudioBuffer<float> out (2, n);
+        {
+            const auto* m = mid.getReadPointer (0);
+            const auto* sd = side.getReadPointer (0);
+            auto* l = out.getWritePointer (0);
+            auto* r = out.getWritePointer (1);
+            for (int i = 0; i < n; ++i)
+            {
+                l[i] = m[i] + sd[i];
+                r[i] = m[i] - sd[i];
+            }
+        }
+        splitAndFeed (out, oM, oS);
+
+        auto bandError = [] (const SpectrumAnalyzer& a, const SpectrumAnalyzer& b)
+        {
+            const auto pa = a.getAveragedProfile();
+            const auto pb = b.getAveragedProfile();
+            double sum = 0.0, mx = 0.0;
+            for (int i = 0; i < SpectralProfile::numBands; ++i)
+            {
+                const double e = std::abs (pa.bandsDb[(size_t) i] - pb.bandsDb[(size_t) i]);
+                sum += e;
+                mx = juce::jmax (mx, e);
+            }
+            return std::pair<double, double> { sum / SpectralProfile::numBands, mx };
+        };
+
+        const auto [em, xm] = bandError (oM, tM);
+        const auto [es, xs] = bandError (oS, tS);
+        std::cout << "  M/S: Mid medio = " << em << " dB, Side medio = " << es << " dB\n";
+        CHECK (em < 0.5 && xm < 2.0, "loop chiuso M/S: Mid converge");
+        CHECK (es < 0.5 && xs < 2.0, "loop chiuso M/S: Side converge");
+    }
+
     // --- Test 7: round-trip JSON del preset ---
     {
         SpectralProfile p;

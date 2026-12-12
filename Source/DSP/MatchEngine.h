@@ -15,8 +15,11 @@ namespace match
     // escluse (rumble; risoluzione FFT insufficiente per correggerle).
     constexpr int firstCorrectableBand = 4; // bordo superiore ~31 Hz
 
+    // ===== versioni su array (usate da Mid e Side) =====
+
     inline std::array<float, (size_t) SpectralProfile::numBands>
-    computeCorrection (const SpectralProfile& target, const SpectralProfile& current)
+    computeCorrection (const std::array<float, (size_t) SpectralProfile::numBands>& target,
+                       const std::array<float, (size_t) SpectralProfile::numBands>& current)
     {
         constexpr int N = SpectralProfile::numBands;
         std::array<float, (size_t) N> g {};
@@ -24,7 +27,7 @@ namespace match
         for (int i = 0; i < N; ++i)
             g[(size_t) i] = i < firstCorrectableBand ? 0.0f
                           : juce::jlimit (-maxGainDb, maxGainDb,
-                                          target.bandsDb[(size_t) i] - current.bandsDb[(size_t) i]);
+                                          target[(size_t) i] - current[(size_t) i]);
 
         // Smussatura adiacente (3 passaggi, kernel 1/4-1/2-1/4).
         for (int pass = 0; pass < 3; ++pass)
@@ -45,12 +48,9 @@ namespace match
         return g;
     }
 
-    // Raffinamento iterativo (pre-distorsione): simula la risposta composita
-    // dei biquad peaking con i guadagni correnti, misura l'energia per banda
-    // ottenuta, e corregge il residuo fino a convergenza.
     inline std::array<float, (size_t) SpectralProfile::numBands>
-    refineCorrection (const SpectralProfile& target,
-                      const SpectralProfile& current,
+    refineCorrection (const std::array<float, (size_t) SpectralProfile::numBands>& target,
+                      const std::array<float, (size_t) SpectralProfile::numBands>& current,
                       const std::array<float, (size_t) SpectralProfile::numBands>& initialGains,
                       double sampleRate,
                       float amount,
@@ -100,7 +100,7 @@ namespace match
                 const size_t gi = (size_t) i;
                 const double c1 = cos1[gi], s1 = sin1[gi], c2 = cos2[gi], s2 = sin2[gi];
                 double h2 = 1.0;
-                for (int b = 0; b < N; ++b)
+                for (int b = firstCorrectableBand; b < N; ++b)
                 {
                     const auto& c = coeffs[(size_t) b];
                     if (c == nullptr)
@@ -131,8 +131,8 @@ namespace match
             double worst = 0.0;
             for (int b = 0; b < N; ++b)
             {
-                const double achieved = current.bandsDb[(size_t) b] + (filtDb[(size_t) b] - filtMean);
-                const double residual = target.bandsDb[(size_t) b] - achieved;
+                const double achieved = current[(size_t) b] + (filtDb[(size_t) b] - filtMean);
+                const double residual = target[(size_t) b] - achieved;
                 worst = juce::jmax (worst, std::abs (residual));
                 g[(size_t) b] = juce::jlimit (-maxGainDb, maxGainDb,
                                               g[(size_t) b] + (float) (0.9 * residual));
@@ -143,5 +143,24 @@ namespace match
         }
 
         return g;
+    }
+
+    // ===== versioni su struct (delegano) =====
+
+    inline std::array<float, (size_t) SpectralProfile::numBands>
+    computeCorrection (const SpectralProfile& target, const SpectralProfile& current)
+    {
+        return computeCorrection (target.bandsDb, current.bandsDb);
+    }
+
+    inline std::array<float, (size_t) SpectralProfile::numBands>
+    refineCorrection (const SpectralProfile& target,
+                      const SpectralProfile& current,
+                      const std::array<float, (size_t) SpectralProfile::numBands>& initialGains,
+                      double sampleRate,
+                      float amount,
+                      int maxIterations = 12)
+    {
+        return refineCorrection (target.bandsDb, current.bandsDb, initialGains, sampleRate, amount, maxIterations);
     }
 }

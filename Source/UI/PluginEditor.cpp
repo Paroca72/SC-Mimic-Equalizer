@@ -441,8 +441,18 @@ void SCEqualizerAudioProcessorEditor::timerCallback()
                                                       processor.getMatchedSource(),
                                                       processor.getCorrection(),
                                                       processor.getSampleRate(),
-                                                      processor.getAmount());
+                                                      processor.getAppliedAmount());
         processor.applyRefinedCorrection (refined);
+
+        if (processor.isSideMatched())
+        {
+            const auto refinedSide = match::refineCorrection (processor.getTargetSide(),
+                                                              processor.getMatchedSourceSide(),
+                                                              processor.getCorrectionSide(),
+                                                              processor.getSampleRate(),
+                                                              processor.getAppliedAmount());
+            processor.applyRefinedCorrectionSide (refinedSide);
+        }
     }
 
     const double progress = processor.getProgress();
@@ -515,8 +525,9 @@ void SCEqualizerAudioProcessorEditor::updateControls()
     {
         if (processor.isMatched())
         {
+            const juce::String mode = processor.isSideMatched() ? "M+S" : "M";
             stateLabel.setColour (juce::Label::textColourId, juce::Colour (0xff81c784));
-            stateLabel.setText ("Match applied (" + juce::String (processor.getTargetName()) + ")  -  Amount " +
+            stateLabel.setText ("Match applied (" + juce::String (processor.getTargetName()) + ", " + mode + ")  -  Amount " +
                 juce::String ((int) (processor.getAmount() * 100.0f)) + "%", juce::dontSendNotification);
         }
         else if (processor.isTargetLoaded())

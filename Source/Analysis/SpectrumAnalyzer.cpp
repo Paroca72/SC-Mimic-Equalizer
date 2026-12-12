@@ -85,6 +85,16 @@ bool SpectrumAnalyzer::isSilent() const
     return total <= (double) framesAccumulated * 1.0e-9;
 }
 
+double SpectrumAnalyzer::getTotalAveragePower() const
+{
+    if (framesAccumulated == 0)
+        return 0.0;
+    double total = 0.0;
+    for (auto v : powerSum)
+        total += v;
+    return total / (double) framesAccumulated;
+}
+
 SpectralProfile SpectrumAnalyzer::getAveragedProfile() const
 {
     SpectralProfile p;

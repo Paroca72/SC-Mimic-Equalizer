@@ -24,6 +24,9 @@ public:
     // Profilo breve per il display (insegue il segnale).
     SpectralProfile getDisplayProfile() const;
 
+    // Potenza media totale (linear): per il guardia anti-mono del Side.
+    double getTotalAveragePower() const;
+
 private:
     void handleFrame();
     void resetCounters();

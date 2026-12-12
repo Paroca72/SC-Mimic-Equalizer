@@ -32,12 +32,17 @@ public:
 
     const SpectralProfile& getTarget() const { return target; }
     const SpectralProfile& getMatchedSource() const { return matchedSource; }
+    const SpectralProfile& getTargetSide() const { return targetSide; }
+    const SpectralProfile& getMatchedSourceSide() const { return matchedSourceSide; }
+    bool isSideMatched() const { return matchedSide; }
     const juce::String& getTargetName() const { return targetName; }
     const std::array<float, (size_t) SpectralProfile::numBands>& getCorrection() const { return correction; }
+    const std::array<float, (size_t) SpectralProfile::numBands>& getCorrectionSide() const { return correctionSide; }
     SpectrumAnalyzer& getAnalyzer() { return analyzer; }
     SpectrumAnalyzer& getOutputAnalyzer() { return outputAnalyzer; }
     juce::AudioParameterFloat& getAmountParameter() { return *amountParam; }
     float getAmount() const { return amountParam->get(); }
+    float getAppliedAmount() const { return appliedAmount; }
 
     // -- flusso di lavoro (chiamato dal thread di messaggi) --
     void startLearning();
@@ -50,6 +55,7 @@ public:
 
     // Raffinamento iterativo del match (thread di messaggi, dopo il matchDone).
     void applyRefinedCorrection (const std::array<float, (size_t) SpectralProfile::numBands>& refined);
+    void applyRefinedCorrectionSide (const std::array<float, (size_t) SpectralProfile::numBands>& refined);
 
     // Eventi maturati sul thread audio, da consumare nel timer della GUI.
     enum Event { none = 0, matchDone = 2, matchFailed = 4 };
@@ -102,10 +108,13 @@ private:
     void clearCorrection();
 
     juce::AudioParameterFloat* amountParam = nullptr;
-    SpectrumAnalyzer analyzer;        // pre-EQ: spettro live "in"
+    SpectrumAnalyzer analyzer;        // Mid pre-EQ: spettro live "in"
+    SpectrumAnalyzer sideAnalyzer;    // Side pre-EQ (per il match M/S)
     SpectrumAnalyzer outputAnalyzer;  // post-EQ: spettro live "out"
-    SpectrumAnalyzer liveAnalyzer;    // finestra continua della modalita' Live
+    SpectrumAnalyzer liveAnalyzer;    // finestra continua della modalita' Live (dormiente)
     BandEq eq;
+    BandEq eqSide;
+    juce::AudioBuffer<float> midBuffer, sideBuffer;
 
     std::atomic<State> state { State::idle };
     bool targetLoaded = false;   // thread di messaggi
@@ -113,9 +122,14 @@ private:
     std::atomic<bool> eqActive { false };
 
     SpectralProfile target;      // thread di messaggi (letto dal thread audio in finalize)
-    SpectralProfile matchedSource; // spettro del mix al momento del match (per il raffinamento)
+    SpectralProfile targetSide;  // curva Side del riferimento (se hasSide)
+    bool targetSideLoaded = false;
+    SpectralProfile matchedSource;      // spettro Mid del mix al momento del match
+    SpectralProfile matchedSourceSide;  // spettro Side al momento del match
+    bool matchedSide = false;
     juce::String targetName;
     std::array<float, (size_t) SpectralProfile::numBands> correction {};
+    std::array<float, (size_t) SpectralProfile::numBands> correctionSide {};
     float appliedAmount = -1.0f;
 
     long long analyzingSamples = 0;

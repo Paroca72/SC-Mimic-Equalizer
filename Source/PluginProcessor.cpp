@@ -15,16 +15,27 @@ SCEqualizerAudioProcessor::SCEqualizerAudioProcessor()
     addParameter (amountParam);
 }
 
-void SCEqualizerAudioProcessor::prepareToPlay (double sampleRate, int)
+void SCEqualizerAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
 {
     analyzer.prepare (sampleRate);
     analyzer.reset();
+    sideAnalyzer.prepare (sampleRate);
+    sideAnalyzer.reset();
     outputAnalyzer.prepare (sampleRate);
     outputAnalyzer.reset();
     liveAnalyzer.prepare (sampleRate);
     liveAnalyzer.reset();
     eq.prepare (sampleRate, 2);
     eq.reset();
+    eqSide.prepare (sampleRate, 1);
+    eqSide.reset();
+
+    const int capacity = juce::jmax (samplesPerBlock, 1024) + 64;
+    midBuffer.setSize (1, capacity, false, false, false);
+    sideBuffer.setSize (1, capacity, false, false, false);
+    midBuffer.clear();
+    sideBuffer.clear();
+
     analyzingSamples = 0;
     learningSamples = 0;
     liveSamples = 0;
@@ -47,22 +58,61 @@ void SCEqualizerAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, 
 
     const float a = amountParam->get();
     const State s = state.load (std::memory_order_acquire);
+    const int n = buffer.getNumSamples();
+    const int numCh = juce::jmin (2, buffer.getNumChannels());
 
-    // Gate di silenzio: blocchi muti non alimentano l'analisi e non conteggiano.
-    float blockPeak = 0.0f;
-    for (int ch = 0; ch < buffer.getNumChannels(); ++ch)
-        blockPeak = juce::jmax (blockPeak, buffer.getMagnitude (ch, 0, buffer.getNumSamples()));
-    const bool hasSignal = blockPeak > 1.0e-4f;
+    // Scompatto Mid/Side: Mid = centro, Side = differenza tra canali.
+    if (midBuffer.getNumSamples() < n)
+        midBuffer.setSize (1, n, true, true, false);
+    if (sideBuffer.getNumSamples() < n)
+        sideBuffer.setSize (1, n, true, true, false);
 
-    // Spettro live pre-EQ (display "in"): si congela sull'ultimo segnale nei silenzi.
+    auto* mPtr = midBuffer.getWritePointer (0);
+    auto* sPtr = sideBuffer.getWritePointer (0);
+    float midPeak = 0.0f, sidePeak = 0.0f;
+
+    if (numCh >= 2)
+    {
+        const auto* l = buffer.getReadPointer (0);
+        const auto* r = buffer.getReadPointer (1);
+        for (int i = 0; i < n; ++i)
+        {
+            const float m = (l[i] + r[i]) * 0.5f;
+            const float sd = (l[i] - r[i]) * 0.5f;
+            mPtr[i] = m;
+            sPtr[i] = sd;
+            midPeak = juce::jmax (midPeak, std::abs (m));
+            sidePeak = juce::jmax (sidePeak, std::abs (sd));
+        }
+    }
+    else
+    {
+        const auto* c0 = buffer.getReadPointer (0);
+        for (int i = 0; i < n; ++i)
+        {
+            mPtr[i] = c0[i];
+            sPtr[i] = 0.0f;
+        }
+        midPeak = buffer.getMagnitude (0, 0, n);
+        sidePeak = 0.0f;
+    }
+
+    const bool hasSignal = midPeak > 1.0e-4f || sidePeak > 1.0e-4f;
+
+    // Spettro live pre-EQ (display "in" = Mid): si congela nei silenzi.
     if (hasSignal)
-        analyzer.process (buffer.getArrayOfReadPointers(), buffer.getNumChannels(), buffer.getNumSamples());
+    {
+        const float* const midIn[] = { midBuffer.getReadPointer (0) };
+        const float* const sideIn[] = { sideBuffer.getReadPointer (0) };
+        analyzer.process (midIn, 1, n);
+        sideAnalyzer.process (sideIn, 1, n);
+    }
 
     if (s == State::analyzing)
     {
         if (hasSignal)
         {
-            analyzingSamples += buffer.getNumSamples();
+            analyzingSamples += n;
             if (analyzingSamples >= (long long) (matchCaptureSeconds * getSampleRate()))
             {
                 finalizeMatch();
@@ -74,7 +124,7 @@ void SCEqualizerAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, 
     {
         // Il learning gira finche' l'utente non stoppa (minimo in finalizeLearning).
         if (hasSignal)
-            learningSamples += buffer.getNumSamples();
+            learningSamples += n;
     }
 
     else if (liveEnabled.load (std::memory_order_acquire) && matched)
@@ -114,11 +164,31 @@ void SCEqualizerAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, 
         {
             appliedAmount = a;
             eq.setGains (correction, a);
+            eqSide.setGains (correctionSide, a);
         }
-        eq.process (buffer);
+        eq.process (midBuffer);
+        eqSide.process (sideBuffer);
+
+        // Ricompone L/R: L = Mid + Side, R = Mid - Side.
+        if (numCh >= 2)
+        {
+            auto* l = buffer.getWritePointer (0);
+            auto* r = buffer.getWritePointer (1);
+            for (int i = 0; i < n; ++i)
+            {
+                const float m = mPtr[i];
+                const float sd = sPtr[i];
+                l[i] = m + sd;
+                r[i] = m - sd;
+            }
+        }
+        else
+        {
+            buffer.copyFrom (0, 0, midBuffer, 0, 0, n);
+        }
 
         // Spettro live post-EQ (display "out").
-        outputAnalyzer.process (buffer.getArrayOfReadPointers(), buffer.getNumChannels(), buffer.getNumSamples());
+        outputAnalyzer.process (buffer.getArrayOfReadPointers(), buffer.getNumChannels(), n);
     }
 }
 
@@ -160,6 +230,9 @@ bool SCEqualizerAudioProcessor::finalizeLearning (const juce::String& presetName
 
     state.store (State::idle, std::memory_order_release);
     target = analyzer.getAveragedProfile();
+    targetSide = sideAnalyzer.getAveragedProfile();
+    targetSideLoaded = ! sideAnalyzer.isSilent();
+    target.hasSide = targetSideLoaded;
     target.name = presetName;
     targetName = presetName;
     targetLoaded = true;
@@ -211,6 +284,8 @@ void SCEqualizerAudioProcessor::setTargetFromProfile (const SpectralProfile& pro
     target.name = name;
     targetName = name;
     targetLoaded = true;
+    targetSide = profile;
+    targetSideLoaded = profile.hasSide;
     clearCorrection();
 }
 
@@ -255,10 +330,13 @@ bool SCEqualizerAudioProcessor::loadProfileFromFile (const juce::File& file, juc
 void SCEqualizerAudioProcessor::clearCorrection()
 {
     matched = false;
+    matchedSide = false;
     eqActive.store (false, std::memory_order_release);
     correction.fill (0.0f);
+    correctionSide.fill (0.0f);
     appliedAmount = -1.0f;
     eq.setGains (correction, 1.0f);
+    eqSide.setGains (correctionSide, 1.0f);
     state.store (State::idle, std::memory_order_release);
 }
 
@@ -275,10 +353,29 @@ void SCEqualizerAudioProcessor::finalizeMatch()
     const auto current = analyzer.getAveragedProfile();
     matchedSource = current;
     correction = match::computeCorrection (target, current);
+
+    // Guardia anti-mono: side sotto -30 dB rispetto al Mid non si corregge.
+    const double midPower = juce::jmax (analyzer.getTotalAveragePower(), 1.0e-30);
+    const double sideRel = sideAnalyzer.getTotalAveragePower() / midPower;
+    matchedSide = targetSideLoaded && sideRel > 1.0e-3;
+
+    if (matchedSide)
+    {
+        const auto currentSide = sideAnalyzer.getAveragedProfile();
+        matchedSourceSide = currentSide;
+        correctionSide = match::computeCorrection (targetSide, currentSide);
+    }
+    else
+    {
+        correctionSide.fill (0.0f);
+        matchedSourceSide = SpectralProfile();
+    }
+
     matched = true;
     eqActive.store (true, std::memory_order_release);
     appliedAmount = amountParam->get();
     eq.setGains (correction, appliedAmount);
+    eqSide.setGains (correctionSide, appliedAmount);
 }
 
 void SCEqualizerAudioProcessor::applyRefinedCorrection (const std::array<float, (size_t) SpectralProfile::numBands>& refined)
@@ -288,6 +385,15 @@ void SCEqualizerAudioProcessor::applyRefinedCorrection (const std::array<float, 
     correction = refined;
     appliedAmount = amountParam->get();
     eq.setGains (correction, appliedAmount);
+}
+
+void SCEqualizerAudioProcessor::applyRefinedCorrectionSide (const std::array<float, (size_t) SpectralProfile::numBands>& refined)
+{
+    if (! matchedSide)
+        return;
+    correctionSide = refined;
+    appliedAmount = amountParam->get();
+    eqSide.setGains (correctionSide, appliedAmount);
 }
 
 int SCEqualizerAudioProcessor::pollEvents()
@@ -323,6 +429,13 @@ void SCEqualizerAudioProcessor::getStateInformation (juce::MemoryBlock& destData
         for (int i = 0; i < SpectralProfile::numBands; ++i)
             arr.add (correction[(size_t) i]);
         tree.setProperty ("correction", arr, nullptr);
+        if (matchedSide)
+        {
+            juce::Array<juce::var> arrS;
+            for (int i = 0; i < SpectralProfile::numBands; ++i)
+                arrS.add (correctionSide[(size_t) i]);
+            tree.setProperty ("correctionSide", arrS, nullptr);
+        }
     }
     juce::MemoryOutputStream mo (destData, false);
     tree.writeToStream (mo);
@@ -362,6 +475,15 @@ void SCEqualizerAudioProcessor::setStateInformation (const void* data, int sizeI
             eqActive.store (true, std::memory_order_release);
             appliedAmount = amount;
             eq.setGains (correction, amount);
+
+            auto arrS = tree.getProperty ("correctionSide");
+            if (arrS.isArray() && arrS.size() == SpectralProfile::numBands)
+            {
+                for (int i = 0; i < SpectralProfile::numBands; ++i)
+                    correctionSide[(size_t) i] = (float) (double) arrS[i];
+                matchedSide = true;
+                eqSide.setGains (correctionSide, amount);
+            }
         }
     }
 }

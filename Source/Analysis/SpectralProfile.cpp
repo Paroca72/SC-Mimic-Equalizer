@@ -50,6 +50,14 @@ juce::var SpectralProfile::toJson() const
     for (int i = 0; i < numBands; ++i)
         arr.add (bandsDb[(size_t) i]);
     obj->setProperty ("bands", arr);
+
+    if (hasSide)
+    {
+        juce::Array<juce::var> side;
+        for (int i = 0; i < numBands; ++i)
+            side.add (sideDb[(size_t) i]);
+        obj->setProperty ("bandsSide", side);
+    }
     return juce::var (obj);
 }
 
@@ -92,5 +100,14 @@ bool SpectralProfile::fromJson (const juce::var& source, SpectralProfile& out)
     for (int i = 0; i < numBands; ++i)
         out.bandsDb[(size_t) i] = (float) (double) arr[i];
     out.version = 2;
+
+    // curva Side opzionale
+    auto sideArr = obj->getProperty ("bandsSide");
+    if (sideArr.isArray() && sideArr.size() == numBands)
+    {
+        for (int i = 0; i < numBands; ++i)
+            out.sideDb[(size_t) i] = (float) (double) sideArr[i];
+        out.hasSide = true;
+    }
     return true;
 }
