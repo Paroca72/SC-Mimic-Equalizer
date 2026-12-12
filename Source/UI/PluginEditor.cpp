@@ -526,9 +526,20 @@ void SCEqualizerAudioProcessorEditor::updateControls()
         if (processor.isMatched())
         {
             const juce::String mode = processor.isSideMatched() ? "M+S" : "M";
+            juce::String errorTxt;
+            if (processor.getOutputAnalyzer().hasData())
+            {
+                const auto& outP = processor.getOutputAnalyzer().getAveragedProfile();
+                const auto& tgt = processor.getTarget();
+                double s = 0.0;
+                for (int i = match::firstCorrectableBand; i < SpectralProfile::numBands; ++i)
+                    s += std::abs (outP.bandsDb[(size_t) i] - tgt.bandsDb[(size_t) i]);
+                const double err = s / (double) (SpectralProfile::numBands - match::firstCorrectableBand);
+                errorTxt = "  -  error " + juce::String (err, 1) + " dB";
+            }
             stateLabel.setColour (juce::Label::textColourId, juce::Colour (0xff81c784));
             stateLabel.setText ("Match applied (" + juce::String (processor.getTargetName()) + ", " + mode + ")  -  Amount " +
-                juce::String ((int) (processor.getAmount() * 100.0f)) + "%", juce::dontSendNotification);
+                juce::String ((int) (processor.getAmount() * 100.0f)) + "%" + errorTxt, juce::dontSendNotification);
         }
         else if (processor.isTargetLoaded())
         {
