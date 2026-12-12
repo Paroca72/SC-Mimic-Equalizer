@@ -1,0 +1,377 @@
+#include "PluginProcessor.h"
+#include "UI/PluginEditor.h"
+
+SCEqualizerAudioProcessor::SCEqualizerAudioProcessor()
+    : AudioProcessor (BusesProperties()
+        .withInput  ("Input",  juce::AudioChannelSet::stereo(), true)
+        .withOutput ("Output", juce::AudioChannelSet::stereo(), true))
+{
+    amountParam = new juce::AudioParameterFloat (
+        juce::ParameterID { "amount", 1 },
+        "Amount",
+        juce::NormalisableRange<float> (0.0f, 1.5f, 0.01f),
+        1.0f,
+        juce::AudioParameterFloatAttributes().withLabel ("%"));
+    addParameter (amountParam);
+}
+
+void SCEqualizerAudioProcessor::prepareToPlay (double sampleRate, int)
+{
+    analyzer.prepare (sampleRate);
+    analyzer.reset();
+    outputAnalyzer.prepare (sampleRate);
+    outputAnalyzer.reset();
+    liveAnalyzer.prepare (sampleRate);
+    liveAnalyzer.reset();
+    eq.prepare (sampleRate, 2);
+    eq.reset();
+    analyzingSamples = 0;
+    learningSamples = 0;
+    liveSamples = 0;
+    appliedAmount = -1.0f;
+    if (state.load (std::memory_order_acquire) != SCEqualizerAudioProcessor::State::idle)
+        state.store (SCEqualizerAudioProcessor::State::idle, std::memory_order_release);
+}
+
+void SCEqualizerAudioProcessor::releaseResources() {}
+
+bool SCEqualizerAudioProcessor::isBusesLayoutSupported (const BusesLayout& layouts) const
+{
+    return layouts.getMainOutputChannelSet() == juce::AudioChannelSet::stereo()
+        && layouts.getMainInputChannelSet()  == juce::AudioChannelSet::stereo();
+}
+
+void SCEqualizerAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
+{
+    juce::ScopedNoDenormals noDenormals;
+
+    const float a = amountParam->get();
+    const State s = state.load (std::memory_order_acquire);
+
+    // Gate di silenzio: blocchi muti non alimentano l'analisi e non conteggiano.
+    float blockPeak = 0.0f;
+    for (int ch = 0; ch < buffer.getNumChannels(); ++ch)
+        blockPeak = juce::jmax (blockPeak, buffer.getMagnitude (ch, 0, buffer.getNumSamples()));
+    const bool hasSignal = blockPeak > 1.0e-4f;
+
+    // Spettro live pre-EQ (display "in"): si congela sull'ultimo segnale nei silenzi.
+    if (hasSignal)
+        analyzer.process (buffer.getArrayOfReadPointers(), buffer.getNumChannels(), buffer.getNumSamples());
+
+    if (s == State::analyzing)
+    {
+        if (hasSignal)
+        {
+            analyzingSamples += buffer.getNumSamples();
+            if (analyzingSamples >= (long long) (matchCaptureSeconds * getSampleRate()))
+            {
+                finalizeMatch();
+                pendingEvents.fetch_or (matchDone, std::memory_order_release);
+            }
+        }
+    }
+    else if (s == State::learning)
+    {
+        // Il learning gira finche' l'utente non stoppa (minimo in finalizeLearning).
+        if (hasSignal)
+            learningSamples += buffer.getNumSamples();
+    }
+
+    else if (liveEnabled.load (std::memory_order_acquire) && matched)
+    {
+        if (liveNeedsReset.exchange (false, std::memory_order_acq_rel))
+        {
+            liveAnalyzer.reset();
+            liveSamples = 0;
+        }
+
+        // Analisi PRE-EQ: senza questo, il plugin si misurerebbe da solo
+        // e la correzione tenderebbe al piatto.
+        liveAnalyzer.process (buffer.getArrayOfReadPointers(), buffer.getNumChannels(), buffer.getNumSamples());
+        liveSamples += buffer.getNumSamples();
+
+        const double react = juce::jlimit (0.0f, 1.0f, reactivity.load (std::memory_order_acquire));
+        const double interval = 1.0 - 0.85 * react;   // 1.0 .. 0.15 s
+        const double glide    = 3.0 - 2.6  * react;   // 3.0 .. 0.4 s
+        eq.setGlide ((float) glide);
+
+        if (liveSamples >= (long long) (interval * getSampleRate()))
+        {
+            if (liveAnalyzer.hasData() && ! liveAnalyzer.isSilent())
+            {
+                const auto current = liveAnalyzer.getAveragedProfile();
+                correction = match::computeCorrection (target, current);
+                eq.setGains (correction, a);
+            }
+            liveSamples = 0;
+            liveAnalyzer.reset();
+        }
+    }
+
+    if (matched && eqActive.load (std::memory_order_acquire))
+    {
+        if (std::abs (a - appliedAmount) > 1.0e-3f)
+        {
+            appliedAmount = a;
+            eq.setGains (correction, a);
+        }
+        eq.process (buffer);
+
+        // Spettro live post-EQ (display "out").
+        outputAnalyzer.process (buffer.getArrayOfReadPointers(), buffer.getNumChannels(), buffer.getNumSamples());
+    }
+}
+
+// -- flusso di lavoro --
+
+void SCEqualizerAudioProcessor::startLearning()
+{
+    // Un nuovo Learn scarta il target precedente a schermo
+    // (il preset resta comunque salvato su disco).
+    targetLoaded = false;
+    target = SpectralProfile();
+    targetName = {};
+    clearCorrection();
+
+    state.store (State::learning, std::memory_order_release);
+    learningSamples = 0;
+    analyzer.reset();
+}
+
+bool SCEqualizerAudioProcessor::finalizeLearning (const juce::String& presetName, juce::String& error)
+{
+    if (state.load (std::memory_order_acquire) != State::learning)
+    {
+        error = "Learn not active";
+        return false;
+    }
+
+    if ((double) learningSamples < learnMinSeconds * getSampleRate())
+    {
+        error = "Minimum " + juce::String (learnMinSeconds, 0) + " s not reached yet - keep playing";
+        return false;
+    }
+
+    if (! analyzer.hasData() || analyzer.isSilent())
+    {
+        error = "No signal during Learn";
+        return false;
+    }
+
+    state.store (State::idle, std::memory_order_release);
+    target = analyzer.getAveragedProfile();
+    target.name = presetName;
+    targetName = presetName;
+    targetLoaded = true;
+    clearCorrection();
+    return true;
+}
+
+bool SCEqualizerAudioProcessor::startMatch (juce::String& error)
+{
+    if (! targetLoaded)
+    {
+        error = "No reference loaded";
+        return false;
+    }
+    state.store (State::analyzing, std::memory_order_release);
+    analyzingSamples = 0;
+    analyzer.reset();
+    return true;
+}
+
+void SCEqualizerAudioProcessor::stopMatchAndApply()
+{
+    if (state.load (std::memory_order_acquire) != State::analyzing)
+        return;
+    finalizeMatch();
+    pendingEvents.fetch_or (matchDone, std::memory_order_release);
+}
+
+void SCEqualizerAudioProcessor::cancelAnalysis()
+{
+    state.store (State::idle, std::memory_order_release);
+}
+
+void SCEqualizerAudioProcessor::setLive (bool enabled)
+{
+    if (enabled && ! liveEnabled.load (std::memory_order_acquire))
+        liveNeedsReset.store (true, std::memory_order_release);
+    liveEnabled.store (enabled, std::memory_order_release);
+}
+
+void SCEqualizerAudioProcessor::setReactivity (float value)
+{
+    reactivity.store (juce::jlimit (0.0f, 1.0f, value), std::memory_order_release);
+}
+
+void SCEqualizerAudioProcessor::setTargetFromProfile (const SpectralProfile& profile, const juce::String& name)
+{
+    target = profile;
+    target.name = name;
+    targetName = name;
+    targetLoaded = true;
+    clearCorrection();
+}
+
+bool SCEqualizerAudioProcessor::loadProfileFromFile (const juce::File& file, juce::String& error)
+{
+    juce::AudioFormatManager fm;
+    fm.registerBasicFormats();
+
+    std::unique_ptr<juce::AudioFormatReader> reader (fm.createReaderFor (file));
+    if (reader == nullptr)
+    {
+        error = "Unsupported file format";
+        return false;
+    }
+
+    SpectrumAnalyzer fileAnalyzer;
+    fileAnalyzer.prepare (reader->sampleRate);
+
+    juce::AudioBuffer<float> buf ((int) reader->numChannels, 8192);
+    const long long total = reader->lengthInSamples;
+    long long pos = 0;
+    while (pos < total)
+    {
+        const int n = (int) juce::jmin ((long long) buf.getNumSamples(), total - pos);
+        reader->read (&buf, 0, n, pos, true, true);
+        fileAnalyzer.process (buf.getArrayOfReadPointers(), buf.getNumChannels(), n);
+        pos += n;
+    }
+
+    if (! fileAnalyzer.hasData() || fileAnalyzer.isSilent())
+    {
+        error = "File is empty or silent";
+        return false;
+    }
+
+    auto profile = fileAnalyzer.getAveragedProfile();
+    profile.name = file.getFileNameWithoutExtension();
+    setTargetFromProfile (profile, profile.name);
+    return true;
+}
+
+void SCEqualizerAudioProcessor::clearCorrection()
+{
+    matched = false;
+    eqActive.store (false, std::memory_order_release);
+    correction.fill (0.0f);
+    appliedAmount = -1.0f;
+    eq.setGains (correction, 1.0f);
+    state.store (State::idle, std::memory_order_release);
+}
+
+void SCEqualizerAudioProcessor::finalizeMatch()
+{
+    state.store (State::idle, std::memory_order_release);
+
+    if (! analyzer.hasData() || analyzer.isSilent())
+    {
+        pendingEvents.fetch_or (matchFailed, std::memory_order_release);
+        return;
+    }
+
+    const auto current = analyzer.getAveragedProfile();
+    matchedSource = current;
+    correction = match::computeCorrection (target, current);
+    matched = true;
+    eqActive.store (true, std::memory_order_release);
+    appliedAmount = amountParam->get();
+    eq.setGains (correction, appliedAmount);
+}
+
+void SCEqualizerAudioProcessor::applyRefinedCorrection (const std::array<float, (size_t) SpectralProfile::numBands>& refined)
+{
+    if (! matched)
+        return;
+    correction = refined;
+    appliedAmount = amountParam->get();
+    eq.setGains (correction, appliedAmount);
+}
+
+int SCEqualizerAudioProcessor::pollEvents()
+{
+    return pendingEvents.exchange (0, std::memory_order_acq_rel);
+}
+
+double SCEqualizerAudioProcessor::getProgress() const
+{
+    const double sr = getSampleRate() > 0.0 ? getSampleRate() : 48000.0;
+    switch (state.load (std::memory_order_acquire))
+    {
+        case State::learning:  return juce::jlimit (0.0, 1.0, (double) learningSamples  / (learnMinSeconds    * sr));
+        case State::analyzing: return juce::jlimit (0.0, 1.0, (double) analyzingSamples / (matchCaptureSeconds * sr));
+        default: return -1.0;
+    }
+}
+
+// -- stato --
+
+void SCEqualizerAudioProcessor::getStateInformation (juce::MemoryBlock& destData)
+{
+    juce::ValueTree tree ("SC_EQUALIZER");
+    tree.setProperty ("amount", amountParam->get(), nullptr);
+    if (targetLoaded)
+    {
+        tree.setProperty ("target", target.toJson(), nullptr);
+        tree.setProperty ("targetName", targetName, nullptr);
+    }
+    if (matched)
+    {
+        juce::Array<juce::var> arr;
+        for (int i = 0; i < SpectralProfile::numBands; ++i)
+            arr.add (correction[(size_t) i]);
+        tree.setProperty ("correction", arr, nullptr);
+    }
+    juce::MemoryOutputStream mo (destData, false);
+    tree.writeToStream (mo);
+}
+
+void SCEqualizerAudioProcessor::setStateInformation (const void* data, int sizeInBytes)
+{
+    auto tree = juce::ValueTree::readFromData (data, (int) sizeInBytes);
+    if (! tree.isValid() || tree.getType() != juce::Identifier ("SC_EQUALIZER"))
+        return;
+
+    const float amount = (float) (double) tree.getProperty ("amount", 1.0);
+    amountParam->setValueNotifyingHost (amountParam->convertTo0to1 (amount));
+
+    if (tree.hasProperty ("target"))
+    {
+        SpectralProfile p;
+        if (SpectralProfile::fromJson (tree.getProperty ("target"), p))
+        {
+            target = p;
+            targetName = tree.getProperty ("targetName").toString();
+            target.name = targetName;
+            targetLoaded = true;
+        }
+    }
+
+    clearCorrection();
+
+    if (targetLoaded && tree.hasProperty ("correction"))
+    {
+        auto arr = tree.getProperty ("correction");
+        if (arr.isArray() && arr.size() == SpectralProfile::numBands)
+        {
+            for (int i = 0; i < SpectralProfile::numBands; ++i)
+                correction[(size_t) i] = (float) (double) arr[i];
+            matched = true;
+            eqActive.store (true, std::memory_order_release);
+            appliedAmount = amount;
+            eq.setGains (correction, amount);
+        }
+    }
+}
+
+juce::AudioProcessorEditor* SCEqualizerAudioProcessor::createEditor()
+{
+    return new SCEqualizerAudioProcessorEditor (*this);
+}
+
+juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter()
+{
+    return new SCEqualizerAudioProcessor();
+}

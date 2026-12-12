@@ -1,0 +1,20 @@
+# Artefatti di build
+build/
+*.log
+
+# Tooling scaricato (JUCE, CMake, pluginval)
+tools/JUCE-8.0.8/
+tools/cmake-3.29.6-windows-x86_64/
+tools/cmake.zip
+tools/juce.zip
+tools/pluginval/
+tools/pluginval.zip
+tools/tmp/
+tools/install-result.txt
+
+# Binari di rilascio (li gestisce GitHub Releases)
+Rilascio/
+
+# File di sistema
+Thumbs.db
+.DS_Store
