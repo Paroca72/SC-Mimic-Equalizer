@@ -15,6 +15,64 @@ namespace match
     // escluse (rumble; risoluzione FFT insufficiente per correggerle).
     constexpr int firstCorrectableBand = 4; // bordo superiore ~31 Hz
 
+    // Limite globale di intensita': se il delta RMS tra bande supera maxRms,
+    // l'intera curva viene ridotta in proporzione (la forma resta). Impedisce
+    // che sorgenti molto diverse generino muri di boost/cut udibili come
+    // distorsione violenta.
+    constexpr double maxCorrectionRmsDb = 6.0;
+
+    inline void limitCorrectionRms (std::array<float, (size_t) SpectralProfile::numBands>& g)
+    {
+        constexpr int N = SpectralProfile::numBands;
+        double sumSq = 0.0;
+        for (int i = 0; i < N; ++i)
+            sumSq += (double) g[(size_t) i] * g[(size_t) i];
+        const double rms = std::sqrt (sumSq / (double) N);
+        if (rms > maxCorrectionRmsDb)
+        {
+            const float scale = (float) (maxCorrectionRmsDb / rms);
+            for (int i = 0; i < N; ++i)
+                g[(size_t) i] *= scale;
+        }
+    }
+
+    // Limite nel dominio del segnale: l'energia AGGIUNTA dal filtro, ponderata
+    // con la distribuzione energetica reale del segnale per banda, non supera
+    // +4 dB (fattore ~1,6 di RMS). Questo e' cio' che l'orecchio sente.
+    inline void limitCorrectionEnergy (const std::array<float, (size_t) SpectralProfile::numBands>& current,
+                                       std::array<float, (size_t) SpectralProfile::numBands>& g)
+    {
+        constexpr int N = SpectralProfile::numBands;
+        std::array<double, (size_t) N> w {};
+        double tot = 0.0;
+        for (int b = 0; b < N; ++b)
+        {
+            w[(size_t) b] = std::pow (10.0, current[(size_t) b] / 10.0);
+            tot += w[(size_t) b];
+        }
+        if (tot <= 0.0)
+            return;
+        for (int b = 0; b < N; ++b)
+            w[(size_t) b] /= tot;
+
+        const double maxExcess = std::pow (10.0, 4.0 / 10.0) - 1.0; // +4 dB di energia
+        auto excess = [&]()
+        {
+            double e = 0.0;
+            for (int b = 0; b < N; ++b)
+            {
+                const double G = std::pow (10.0, g[(size_t) b] / 20.0);
+                e += w[(size_t) b] * std::max (0.0, G * G - 1.0);
+            }
+            return e;
+        };
+
+        int guard = 0;
+        while (excess() > maxExcess && guard++ < 80)
+            for (int b = 0; b < N; ++b)
+                g[(size_t) b] *= 0.92f;
+    }
+
     // ===== versioni su array (usate da Mid e Side) =====
 
     inline std::array<float, (size_t) SpectralProfile::numBands>
@@ -55,6 +113,8 @@ namespace match
             if (current[(size_t) i] < noiseFloor && g[(size_t) i] > 0.0f)
                 g[(size_t) i] = 0.0f;
 
+        limitCorrectionRms (g);
+        limitCorrectionEnergy (current, g);
         return g;
     }
 
@@ -145,7 +205,7 @@ namespace match
 
             // residuo verso il target e aggiornamento dei guadagni
             double worst = 0.0;
-            for (int b = 0; b < N; ++b)
+            for (int b = firstCorrectableBand; b < N; ++b)
             {
                 const double achieved = current[(size_t) b] + (filtDb[(size_t) b] - filtMean);
                 const double residual = target[(size_t) b] - achieved;
@@ -155,6 +215,9 @@ namespace match
                 g[(size_t) b] = juce::jlimit (-maxGainDb, maxGainDb,
                                               g[(size_t) b] + (float) (0.9 * residual));
             }
+
+            limitCorrectionRms (g);
+            limitCorrectionEnergy (current, g);
 
             if (worst < 0.05)
                 break;

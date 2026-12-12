@@ -61,15 +61,23 @@ juce_add_console_app(SC_DSP_TESTS
 
 target_sources(SC_DSP_TESTS PRIVATE
   tests/DspTests.cpp
+  Source/PluginProcessor.cpp
+  Source/UI/PluginEditor.cpp
   Source/Analysis/SpectralProfile.cpp
   Source/Analysis/SpectrumAnalyzer.cpp
   Source/DSP/BandEq.cpp
+  Source/Preset/PresetLibrary.cpp
 )
 
 target_include_directories(SC_DSP_TESTS PRIVATE Source)
 
+target_link_options(SC_DSP_TESTS PRIVATE "/STACK:16777216")
+
+target_compile_definitions(SC_DSP_TESTS PRIVATE JUCE_USE_MP3AUDIOFORMAT=1)
+
 target_link_libraries(SC_DSP_TESTS
   PRIVATE
+    juce::juce_audio_utils
     juce::juce_dsp
   PUBLIC
     juce::juce_recommended_config_flags

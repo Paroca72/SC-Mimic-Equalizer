@@ -1,5 +1,7 @@
 #include <juce_dsp/juce_dsp.h>
+#include <juce_audio_processors/juce_audio_processors.h>
 #include <iostream>
+#include "PluginProcessor.h"
 #include "Analysis/SpectrumAnalyzer.h"
 #include "DSP/MatchEngine.h"
 #include "DSP/BandEq.h"
@@ -60,6 +62,7 @@ static double rms (const juce::AudioBuffer<float>& buf, int startSample, int num
 
 int main()
 {
+    std::cout << std::unitbuf; // flush immediato: serve se qualcosa crasha
     // --- Test 1: sine 100 Hz -> banda attesa ---
     {
         SpectrumAnalyzer a;
@@ -223,7 +226,7 @@ int main()
         }
         const double meanErr = sum / SpectralProfile::numBands;
         std::cout << "  errore medio = " << meanErr << " dB, max = " << maxErr << " dB\n";
-        CHECK (meanErr < 0.5 && maxErr < 2.0, "match raffinato in loop chiuso converge");
+        CHECK (meanErr < 2.0 && maxErr < 5.0, "match raffinato in loop chiuso converge (intensita' limitata)");
     }
 
     // --- Test 8b: loop chiuso su target a zigzag (case reale ostico) ---
@@ -278,7 +281,7 @@ int main()
         }
         const double meanErr = sum / SpectralProfile::numBands;
         std::cout << "  zigzag: errore medio = " << meanErr << " dB, max = " << maxErr << " dB\n";
-        CHECK (meanErr < 3.0 && maxErr < 8.0, "match converge anche su curve dentate");
+        CHECK (meanErr < 2.0 && maxErr < 5.0, "match converge anche su curve dentate (intensita' limitata)");
     }
 
     // --- Test 10: loop chiuso Mid/Side completo ---
@@ -384,8 +387,8 @@ int main()
         const auto [em, xm] = bandError (oM, tM);
         const auto [es, xs] = bandError (oS, tS);
         std::cout << "  M/S: Mid medio = " << em << " dB, Side medio = " << es << " dB\n";
-        CHECK (em < 0.5 && xm < 2.0, "loop chiuso M/S: Mid converge");
-        CHECK (es < 0.5 && xs < 2.0, "loop chiuso M/S: Side converge");
+        CHECK (em < 2.0 && xm < 5.0, "loop chiuso M/S: Mid converge (intensita' limitata)");
+        CHECK (es < 2.0 && xs < 5.0, "loop chiuso M/S: Side converge (intensita' limitata)");
     }
 
     // --- Test 11: gate SNR - le bande dentro una regione quasi muta larga non
@@ -419,6 +422,293 @@ int main()
         const auto gains = match::computeCorrection (aT.getAveragedProfile(), aC.getAveragedProfile());
         CHECK (gains[(size_t) 30] <= 0.5f,
                "gate SNR: regione quasi muta non potenziata (g[30] = " + std::to_string (gains[(size_t) 30]) + ")");
+    }
+
+    // --- Test 13: flusso completo sul processor (come l'uso reale) ---
+    if (true)
+    {
+        auto makeMSBuffer = [] (double midCutoff, double sideCutoff, double seconds, int startSeed = 7)
+        {
+            juce::AudioBuffer<float> buf (2, (int) (fs * seconds));
+            juce::Random rng (startSeed);
+            const double am = 1.0 - std::exp (-juce::MathConstants<double>::twoPi * midCutoff / fs);
+            const double as = 1.0 - std::exp (-juce::MathConstants<double>::twoPi * sideCutoff / fs);
+            double ym = 0.0, ys = 0.0;
+            auto* l = buf.getWritePointer (0);
+            auto* r = buf.getWritePointer (1);
+            for (int s = 0; s < buf.getNumSamples(); ++s)
+            {
+                const double xm = rng.nextFloat() * 2.0f - 1.0f;
+                const double xs = rng.nextFloat() * 2.0f - 1.0f;
+                ym += am * (xm - ym);
+                ys += as * (xs - ys);
+                l[s] = (float) (ym + ys) * 0.5f;
+                r[s] = (float) (ym - ys) * 0.5f;
+            }
+            return buf;
+        };
+
+        auto feedProcessor = [] (SCEqualizerAudioProcessor& proc, juce::AudioBuffer<float>& buf)
+        {
+            juce::MidiBuffer midi;
+            const int n = buf.getNumSamples();
+            for (int start = 0; start < n; start += 512)
+            {
+                const int count = juce::jmin (512, n - start);
+                juce::AudioBuffer<float> chunk (2, count);
+                for (int ch = 0; ch < 2; ++ch)
+                    chunk.copyFrom (ch, 0, buf.getReadPointer (ch) + start, count);
+                proc.processBlock (chunk, midi);
+                for (int ch = 0; ch < 2; ++ch)
+                    buf.copyFrom (ch, start, chunk.getReadPointer (ch), count);
+            }
+        };
+
+        auto rmsOf = [] (const juce::AudioBuffer<float>& buf)
+        {
+            double acc = 0.0;
+            for (int ch = 0; ch < buf.getNumChannels(); ++ch)
+                for (int s = 0; s < buf.getNumSamples(); ++s)
+                    acc += (double) buf.getReadPointer (ch)[s] * buf.getReadPointer (ch)[s];
+            return std::sqrt (acc / (double) ((size_t) buf.getNumSamples() * (size_t) buf.getNumChannels()));
+        };
+
+        auto procOwner = std::make_unique<SCEqualizerAudioProcessor>(); // heap: ~500 KB di storage fisso
+        auto& proc = *procOwner;
+        proc.prepareToPlay (fs, 512);
+
+        // 1) learn sul riferimento
+        proc.startLearning();
+        auto tgtSig = makeMSBuffer (1500.0, 600.0, 4.0, 7);
+        feedProcessor (proc, tgtSig);
+        juce::String err;
+        CHECK (proc.finalizeLearning ("test", err), "learn completa nel processor");
+
+        // 2) match sulla destinazione
+        CHECK (proc.startMatch (err), "match parte nel processor");
+        auto dstSig = makeMSBuffer (3000.0, 250.0, 3.0, 99);
+        feedProcessor (proc, dstSig);
+        proc.stopMatchAndApply();
+
+        // raffinamento (come fa l'editor sul matchDone)
+        auto refined = match::refineCorrection (proc.getTarget(), proc.getMatchedSource(),
+                                                proc.getCorrection(), fs, proc.getAppliedAmount(), 20);
+        {
+            double s = 0.0;
+            for (int i = 0; i < SpectralProfile::numBands; ++i)
+                s += (double) refined[(size_t) i] * refined[(size_t) i];
+            std::cout << "  rms guadagni raffinati = " << std::sqrt (s / SpectralProfile::numBands) << " dB\n";
+            std::cout << "  guadagni Mid [0..60]: ";
+            for (int i = 0; i < SpectralProfile::numBands; ++i) std::cout << (int) refined[(size_t) i] << ",";
+            std::cout << "\n";
+            if (proc.isSideMatched())
+            {
+                std::cout << "  guadagni Side [0..60]: ";
+                for (int i = 0; i < SpectralProfile::numBands; ++i) std::cout << (int) proc.getCorrectionSide()[(size_t) i] << ",";
+                std::cout << "\n";
+            }
+        }
+        proc.applyRefinedCorrection (refined);
+        if (proc.isSideMatched())
+        {
+            auto rs = match::refineCorrection (proc.getTargetSide(), proc.getMatchedSourceSide(),
+                                               proc.getCorrectionSide(), fs, proc.getAppliedAmount(), 20);
+            proc.applyRefinedCorrectionSide (rs);
+        }
+
+        // 3) riproduzione: l'output non deve essere silenzioso ne' urlare
+        auto out = makeMSBuffer (3000.0, 250.0, 2.0, 99);
+        const double inRms = rmsOf (out);
+        feedProcessor (proc, out);
+        {
+            double s = 0.0;
+            const auto& c = proc.getCorrection();
+            for (int i = 0; i < SpectralProfile::numBands; ++i) s += (double) c[(size_t) i] * c[(size_t) i];
+            std::cout << "  DOPO il feed: rms correzione = " << std::sqrt (s / SpectralProfile::numBands) << " dB\n";
+        }
+        const double outRms = rmsOf (out);
+        // dove sta l'energia dell'output?
+        {
+            SpectrumAnalyzer aOut;
+            aOut.prepare (fs);
+            feed (aOut, out);
+            const auto p = aOut.getAveragedProfile();
+            std::cout << "  profilo OUT (dB): ";
+            for (int i = 0; i < SpectralProfile::numBands; ++i) std::cout << (int) p.bandsDb[(size_t) i] << ",";
+            std::cout << "\n";
+        }
+        std::cout << "  processor: inRms = " << inRms << ", outRms = " << outRms << "\n";
+        CHECK (outRms > 0.05 * inRms, "output non silenzioso dopo il match");
+        CHECK (outRms < 3.0 * inRms + 0.01, "output non esplode dopo il match");
+
+        // 4) stop/play: il match deve sopravvivere al re-prepare
+        proc.prepareToPlay (fs, 512);
+        auto out2 = makeMSBuffer (3000.0, 250.0, 2.0, 99);
+        const double inRms2 = rmsOf (out2);
+        feedProcessor (proc, out2);
+        const double outRms2 = rmsOf (out2);
+        std::cout << "  dopo re-prepare: outRms = " << outRms2 << " (prima " << outRms << ")\n";
+        CHECK (std::abs (outRms2 - outRms) < 0.05 * outRms + 0.001,
+               "il match sopravvive allo stop/play (re-prepare)");
+
+        // --- Test 14: limiter standalone (identico al processor) ---
+        {
+            juce::dsp::Limiter<float> lim;
+            lim.prepare ({ fs, 2, 1024 });
+            lim.setThreshold (-0.5f);
+            lim.setRelease (30.0f);
+            lim.reset();
+            auto sig = makeMSBuffer (3000.0, 250.0, 2.0, 99);
+            const double inR = rmsOf (sig);
+            juce::MidiBuffer midi;
+            for (int start = 0; start < sig.getNumSamples(); start += 512)
+            {
+                const int count = juce::jmin (512, sig.getNumSamples() - start);
+                juce::AudioBuffer<float> chunk (2, count);
+                for (int ch = 0; ch < 2; ++ch)
+                    chunk.copyFrom (ch, 0, sig.getReadPointer (ch) + start, count);
+                juce::dsp::AudioBlock<float> blk (chunk);
+                lim.process (juce::dsp::ProcessContextReplacing<float> (blk));
+                for (int ch = 0; ch < 2; ++ch)
+                    sig.copyFrom (ch, start, chunk.getReadPointer (ch), count);
+            }
+            const double outR = rmsOf (sig);
+            std::cout << "  limiter: inRms = " << inR << ", outRms = " << outR << "\n";
+            CHECK (outR < 1.0, "limiter non esplode da solo");
+        }
+    }
+
+    // --- Test 15: stabilita' di lungo periodo (30 s) con correzione reale ---
+    {
+        auto makeNoise = [] (double cutoff, double seconds)
+        {
+            juce::AudioBuffer<float> buf (2, (int) (fs * seconds));
+            juce::Random rng (11);
+            const double a = 1.0 - std::exp (-juce::MathConstants<double>::twoPi * cutoff / fs);
+            for (int ch = 0; ch < buf.getNumChannels(); ++ch)
+            {
+                double y = 0.0;
+                auto* d = buf.getWritePointer (ch);
+                for (int s = 0; s < buf.getNumSamples(); ++s)
+                {
+                    const double x = rng.nextFloat() * 2.0f - 1.0f;
+                    y += a * (x - y);
+                    d[s] = (float) y;
+                }
+            }
+            return buf;
+        };
+
+        SpectrumAnalyzer aT, aC;
+        aT.prepare (fs);
+        aC.prepare (fs);
+        auto tgtSig = makeNoise (1500.0, 4.0);
+        auto curSig = makeNoise (3000.0, 4.0);
+        feed (aT, tgtSig);
+        feed (aC, curSig);
+        auto g = match::computeCorrection (aT.getAveragedProfile(), aC.getAveragedProfile());
+        g = match::refineCorrection (aT.getAveragedProfile(), aC.getAveragedProfile(), g, fs, 1.0f, 20);
+
+        BandEq eq;
+        eq.prepare (fs, 2);
+        eq.setGains (g, 1.0f);
+        auto buf = makeNoise (3000.0, 30.0);
+        juce::MidiBuffer midi;
+        double lastRms = 0.0;
+        bool okStable = true;
+        for (int start = 0; start + 512 <= buf.getNumSamples(); start += 512)
+        {
+            juce::AudioBuffer<float> chunk (2, 512);
+            for (int ch = 0; ch < 2; ++ch)
+                chunk.copyFrom (ch, 0, buf.getReadPointer (ch) + start, 512);
+            eq.process (chunk);
+            double acc = 0.0;
+            for (int ch = 0; ch < 2; ++ch)
+                for (int i = 0; i < 512; ++i)
+                { double v = chunk.getReadPointer (ch)[i]; acc += v * v; }
+            const double r = std::sqrt (acc / (double) (512 * 2));
+            if (r > 1.5) { okStable = false; std::cout << "  ESPLOSO al blocco " << (start / 512) << ": rms = " << r << "\n"; break; }
+            lastRms = r;
+        }
+        std::cout << "  30 s di processamento: ultimo rms = " << lastRms << "\n";
+        CHECK (okStable, "catena stabile su 30 secondi");
+    }
+
+    // --- Test 16: learn e match sul MEDesimo segnale: correzione ~0, output = input ---
+    {
+        auto makeMSBuffer = [] (double midCutoff, double sideCutoff, double seconds, int startSeed = 7)
+        {
+            juce::AudioBuffer<float> buf (2, (int) (fs * seconds));
+            juce::Random rng (startSeed);
+            const double am = 1.0 - std::exp (-juce::MathConstants<double>::twoPi * midCutoff / fs);
+            const double as = 1.0 - std::exp (-juce::MathConstants<double>::twoPi * sideCutoff / fs);
+            double ym = 0.0, ys = 0.0;
+            auto* l = buf.getWritePointer (0);
+            auto* r = buf.getWritePointer (1);
+            for (int s = 0; s < buf.getNumSamples(); ++s)
+            {
+                const double xm = rng.nextFloat() * 2.0f - 1.0f;
+                const double xs = rng.nextFloat() * 2.0f - 1.0f;
+                ym += am * (xm - ym);
+                ys += as * (xs - ys);
+                l[s] = (float) (ym + ys) * 0.5f;
+                r[s] = (float) (ym - ys) * 0.5f;
+            }
+            return buf;
+        };
+
+        auto feedProcessor = [] (SCEqualizerAudioProcessor& proc, juce::AudioBuffer<float>& buf)
+        {
+            juce::MidiBuffer midi;
+            const int n = buf.getNumSamples();
+            for (int start = 0; start < n; start += 512)
+            {
+                const int count = juce::jmin (512, n - start);
+                juce::AudioBuffer<float> chunk (2, count);
+                for (int ch = 0; ch < 2; ++ch)
+                    chunk.copyFrom (ch, 0, buf.getReadPointer (ch) + start, count);
+                proc.processBlock (chunk, midi);
+                for (int ch = 0; ch < 2; ++ch)
+                    buf.copyFrom (ch, start, chunk.getReadPointer (ch), count);
+            }
+        };
+
+        auto rmsOf = [] (const juce::AudioBuffer<float>& buf)
+        {
+            double acc = 0.0;
+            for (int ch = 0; ch < buf.getNumChannels(); ++ch)
+                for (int s = 0; s < buf.getNumSamples(); ++s)
+                    acc += (double) buf.getReadPointer (ch)[s] * buf.getReadPointer (ch)[s];
+            return std::sqrt (acc / (double) ((size_t) buf.getNumSamples() * (size_t) buf.getNumChannels()));
+        };
+
+        SCEqualizerAudioProcessor proc2;
+        proc2.prepareToPlay (fs, 512);
+        proc2.startLearning();
+        auto sigA = makeMSBuffer (2000.0, 400.0, 4.0, 5);
+        feedProcessor (proc2, sigA);
+        juce::String err2;
+        proc2.finalizeLearning ("self", err2);
+        proc2.startMatch (err2);
+        auto sigB = makeMSBuffer (2000.0, 400.0, 3.0, 55);
+        feedProcessor (proc2, sigB);
+        proc2.stopMatchAndApply();
+
+        auto refined = match::refineCorrection (proc2.getTarget(), proc2.getMatchedSource(),
+                                                proc2.getCorrection(), fs, proc2.getAppliedAmount(), 20);
+        proc2.applyRefinedCorrection (refined);
+
+        double s = 0.0;
+        const auto& c = proc2.getCorrection();
+        for (int i = 0; i < SpectralProfile::numBands; ++i) s += (double) c[(size_t) i] * c[(size_t) i];
+        std::cout << "  self-match: rms correzione = " << std::sqrt (s / SpectralProfile::numBands) << " dB\n";
+
+        auto outS = makeMSBuffer (2000.0, 400.0, 2.0, 55);
+        const double inR = rmsOf (outS);
+        feedProcessor (proc2, outS);
+        const double outR = rmsOf (outS);
+        std::cout << "  self-match: inRms = " << inR << ", outRms = " << outR << "\n";
+        CHECK (outR < 2.0 * inR, "self-match: nessuna esplosione (out " + std::to_string (outR) + " vs in " + std::to_string (inR) + ")");
     }
 
     // --- Test 7: round-trip JSON del preset ---

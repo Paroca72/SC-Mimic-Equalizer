@@ -49,6 +49,17 @@ void SCEqualizerAudioProcessor::prepareToPlay (double sampleRate, int samplesPer
     appliedAmount = -1.0f;
     if (state.load (std::memory_order_acquire) != SCEqualizerAudioProcessor::State::idle)
         state.store (SCEqualizerAudioProcessor::State::idle, std::memory_order_release);
+
+    // Il match attivo sopravvive agli stop/play: ri-armo i guadagni
+    // (prepare azzera i filtri; senza questo il match svanisce al primo stop).
+    if (matched)
+    {
+        const juce::ScopedLock sl (correctionLock);
+        const float a = amountParam->get();
+        eq.setGains (correction, a);
+        eqSide.setGains (correctionSide, a);
+        appliedAmount = a;
+    }
 }
 
 void SCEqualizerAudioProcessor::releaseResources() {}
@@ -179,8 +190,12 @@ void SCEqualizerAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, 
             eq.setGains (corrMid, a);
             eqSide.setGains (corrS, a);
         }
-        eq.process (midBuffer);
-        eqSide.process (sideBuffer);
+        // Viste esatte sui primi n campioni: l'EQ non deve mai processare
+        // la coda non scritta dei buffer (stale) oltre il blocco corrente.
+        juce::AudioBuffer<float> midView (midBuffer.getArrayOfWritePointers(), 1, 0, n);
+        juce::AudioBuffer<float> sideView (sideBuffer.getArrayOfWritePointers(), 1, 0, n);
+        eq.process (midView);
+        eqSide.process (sideView);
 
         // Ricompone L/R: L = Mid + Side, R = Mid - Side.
         if (numCh >= 2)
