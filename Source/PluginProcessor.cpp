@@ -374,8 +374,8 @@ void SCEqualizerAudioProcessor::finalizeMatch()
     matched = true;
     eqActive.store (true, std::memory_order_release);
     appliedAmount = amountParam->get();
-    eq.setGains (correction, appliedAmount);
-    eqSide.setGains (correctionSide, appliedAmount);
+    // I guadagni vengono applicati dal thread di messaggi dopo il raffinamento:
+    // niente burst della versione a formula.
 }
 
 void SCEqualizerAudioProcessor::applyRefinedCorrection (const std::array<float, (size_t) SpectralProfile::numBands>& refined)

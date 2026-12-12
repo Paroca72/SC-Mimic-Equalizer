@@ -31,11 +31,12 @@ Gestiti via popup (la UI del plugin è in inglese):
 
 **Nota**: dopo aver aggiornato il plugin, riavvia il DAW (o ricarica il progetto) perché la nuova versione venga caricata.
 
-## Limiti della versione 1
+## Limiti e dettagli
 
 - Correzione statica (auto-match), non inseguimento live.
-- Clamps: ±12 dB per banda; bande quasi silenziose non vengono spinte.
-- Funziona su stereo; la curva è una forma (indipendente dal volume).
+- Tetto di correzione: ±15 dB per banda; le bande sotto 30 Hz non vengono corrette.
+- **Mid/Side**: il match corregge centro (M) e lati (S) indipendentemente — l'etichetta mostra "M+S" quando anche i lati sono corretti; materiale quasi-mono (side sotto -30 dB) viene lasciato in pace per non amplificare rumore.
+- Le curve sono forme (indipendenti dal volume).
 - Il match vale per la parte di brano analizzata: per brani molto dinamici valuta più preset (es. strofa/ritornello).
 
 ## Sviluppo

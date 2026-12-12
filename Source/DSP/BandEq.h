@@ -47,4 +47,7 @@ private:
     // (il thread audio puo' stare dentro process mentre prepare gira).
     static constexpr int maxChannels = 16;
     std::array<std::array<juce::dsp::IIR::Filter<double>, (size_t) SpectralProfile::numBands>, (size_t) maxChannels> filters;
+
+    // Mai nulli: il reset e il processo non devono mai dereferenziare un puntatore nullo.
+    juce::dsp::IIR::Coefficients<double>::Ptr passthroughCoeffs { new juce::dsp::IIR::Coefficients<double> (1.0, 0.0, 1.0, 0.0) };
 };

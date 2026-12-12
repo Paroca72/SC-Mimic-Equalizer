@@ -62,8 +62,8 @@ void BandEq::rebuildCoefficients (const std::array<float, (size_t) SpectralProfi
 
     for (int b = 0; b < SpectralProfile::numBands; ++b)
     {
-        // Le bande inattive restano con coefficients nullo: il processo le salta.
-        juce::dsp::IIR::Coefficients<double>::Ptr coeff;
+        // Le bande inattive ricevono i coefficienti passthrough: MAI nulli.
+        juce::dsp::IIR::Coefficients<double>::Ptr coeff = passthroughCoeffs;
         if (bandActive[(size_t) b])
         {
             const double gainLinear = (double) juce::Decibels::decibelsToGain (gainsDb[(size_t) b] * pendingAmount);

@@ -142,6 +142,62 @@ namespace match
                 break;
         }
 
+        // Sicurezza d'ascolto: la risposta composita (bande sovrapposte si
+        // sommano) non deve superare +18 dB rispetto alla media; se la supera,
+        // tutti i guadagni vengono ridotti in proporzione.
+        double peakRel = 0.0;
+        {
+            // rivaluta la risposta composita finale
+            std::array<juce::dsp::IIR::Coefficients<double>::Ptr, (size_t) N> coeffs;
+            for (int b = firstCorrectableBand; b < N; ++b)
+                if (std::abs (g[(size_t) b] * amount) > 0.01f)
+                    coeffs[(size_t) b] = juce::dsp::IIR::Coefficients<double>::makePeakFilter (
+                        sampleRate, SpectralProfile::bandCenter (b), filterQ,
+                        (double) juce::Decibels::decibelsToGain (g[(size_t) b] * amount));
+
+            std::array<double, (size_t) N> acc {};
+            for (int i = 0; i < gridPoints; ++i)
+            {
+                const size_t gi = (size_t) i;
+                const double c1 = cos1[gi], s1 = sin1[gi], c2 = cos2[gi], s2 = sin2[gi];
+                double h2 = 1.0;
+                for (int b = firstCorrectableBand; b < N; ++b)
+                {
+                    const auto& c = coeffs[(size_t) b];
+                    if (c == nullptr)
+                        continue;
+                    const auto* r = c->getRawCoefficients();
+                    const double num = (r[0] + r[1] * c1 + r[2] * c2) * (r[0] + r[1] * c1 + r[2] * c2)
+                                     + (r[1] * s1 + r[2] * s2) * (r[1] * s1 + r[2] * s2);
+                    const double den = (1.0 + r[3] * c1 + r[4] * c2) * (1.0 + r[3] * c1 + r[4] * c2)
+                                     + (r[3] * s1 + r[4] * s2) * (r[3] * s1 + r[4] * s2);
+                    h2 *= num / den;
+                }
+                acc[(size_t) gridBand[gi]] += h2;
+            }
+
+            double filtMean = 0.0;
+            std::array<double, (size_t) N> filtDbFinal {};
+            for (int b = 0; b < N; ++b)
+            {
+                filtDbFinal[(size_t) b] = gridCount[(size_t) b] > 0
+                                   ? 10.0 * std::log10 (acc[(size_t) b] / (double) gridCount[(size_t) b])
+                                   : 0.0;
+                filtMean += filtDbFinal[(size_t) b];
+            }
+            filtMean /= (double) N;
+            for (int b = 0; b < N; ++b)
+                peakRel = juce::jmax (peakRel, filtDbFinal[(size_t) b] - filtMean);
+        }
+
+        constexpr double compositeCapDb = 18.0;
+        if (peakRel > compositeCapDb)
+        {
+            const float scale = (float) (compositeCapDb / peakRel);
+            for (int b = 0; b < N; ++b)
+                g[(size_t) b] *= scale;
+        }
+
         return g;
     }
 
